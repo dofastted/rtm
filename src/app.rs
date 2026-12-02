@@ -2,6 +2,7 @@
 //! execution of everything the pages ask for.
 
 use crate::collector::{self, Shared};
+use crate::graphics;
 use crate::i18n::{tr, trf};
 use crate::model::{ProcKind, Snapshot};
 use crate::settings::{FontWeight, Settings, Tab, TaskbarStyle, UpdateSpeed};
@@ -145,6 +146,8 @@ pub struct Options {
     pub theme: Option<crate::settings::ThemePref>,
     /// `--tray`: start hidden behind the tray icon (used by "Start with Windows").
     pub start_hidden: bool,
+    /// `--software`: start using software rendering (WARP) instead of GPU acceleration.
+    pub software_rendering: bool,
 }
 
 pub fn run(opts: Options) {
@@ -175,29 +178,34 @@ pub fn run(opts: Options) {
     if settings.always_on_top {
         viewport = viewport.with_always_on_top();
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: !start_hidden,
-        ..Default::default()
+    let gfx_request = graphics::GraphicsRequest {
+        hardware_acceleration: settings.hardware_acceleration,
+        force_software: opts.software_rendering,
     };
-    let result = eframe::run_native(
+    let result = graphics::run_with_fallback(
         shell::WINDOW_TITLE,
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(App::new(
+        viewport,
+        !start_hidden,
+        gfx_request,
+        move |cc| {
+            Box::new(App::new(
                 cc,
-                settings,
+                settings.clone(),
                 start_tab,
                 theme_override,
                 start_hidden,
-            )))
-        }),
+            ))
+        },
     );
-    if let Err(e) = result {
+    if let Err(failure) = result {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let detail = trf(
+            "{0}\n\nDiagnostics saved to {1}",
+            &[&failure.summary, &failure.log_path.display()],
+        );
         let text = sys::util::wide(&trf(
             "Rust Task Manager could not start its window.\n\n{0}",
-            &[&e],
+            &[&detail],
         ));
         let title = sys::util::wide(shell::WINDOW_TITLE);
         unsafe {

@@ -7,7 +7,7 @@ use crate::model::{Affinity, Arch, Priority, Proc, ProcStatus};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_NOT_ALL_ASSIGNED, GENERIC_WRITE, GetLastError, HANDLE, LUID,
@@ -25,22 +25,128 @@ use windows::Win32::System::Diagnostics::Debug::{
     MiniDumpWithFullMemory, MiniDumpWithFullMemoryInfo, MiniDumpWithHandleData,
     MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::{
-    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
+    GetNativeSystemInfo, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
     IMAGE_FILE_MACHINE_ARMNT, IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN,
+    PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_ARM, PROCESSOR_ARCHITECTURE_ARM64,
+    PROCESSOR_ARCHITECTURE_INTEL, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass,
-    GetProcessAffinityMask, GetProcessInformation, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    IsWow64Process2, NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
-    PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_READ, ProcessPowerThrottling,
-    QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass, SetProcessAffinityMask,
-    SetProcessInformation, TerminateProcess,
+    GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsWow64Process,
+    NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
+    PROCESS_DUP_HANDLE, PROCESS_INFORMATION_CLASS, PROCESS_NAME_WIN32,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_READ,
+    ProcessPowerThrottling, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+    SetProcessAffinityMask, TerminateProcess,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR, s, w};
+
+type IsWow64Process2Fn =
+    unsafe extern "system" fn(HANDLE, *mut IMAGE_FILE_MACHINE, *mut IMAGE_FILE_MACHINE) -> BOOL;
+type GetProcessInformationFn =
+    unsafe extern "system" fn(HANDLE, PROCESS_INFORMATION_CLASS, *mut c_void, u32) -> BOOL;
+type SetProcessInformationFn =
+    unsafe extern "system" fn(HANDLE, PROCESS_INFORMATION_CLASS, *const c_void, u32) -> BOOL;
+
+/// Dynamically resolves optional `kernel32.dll` APIs that do not exist on older Windows versions
+/// (for example `IsWow64Process2` was added in Windows 10 1709 / Server 2019, and static imports
+/// would fail OS loading with `0xC0000139` on Windows 10 1507-1703 / LTSC 2016 / Server 2016).
+struct Kernel32Compat {
+    is_wow64_process2: Option<IsWow64Process2Fn>,
+    get_process_information: Option<GetProcessInformationFn>,
+    set_process_information: Option<SetProcessInformationFn>,
+    native_arch: Arch,
+}
+
+fn kernel32_compat() -> &'static Kernel32Compat {
+    static COMPAT: OnceLock<Kernel32Compat> = OnceLock::new();
+    COMPAT.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(w!("kernel32.dll")).ok();
+        let is_wow64_process2 = module
+            .and_then(|m| GetProcAddress(m, s!("IsWow64Process2")))
+            .map(|f| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, IsWow64Process2Fn>(f)
+            });
+        let get_process_information =
+            module
+                .and_then(|m| GetProcAddress(m, s!("GetProcessInformation")))
+                .map(|f| {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        GetProcessInformationFn,
+                    >(f)
+                });
+        let set_process_information =
+            module
+                .and_then(|m| GetProcAddress(m, s!("SetProcessInformation")))
+                .map(|f| {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        SetProcessInformationFn,
+                    >(f)
+                });
+        let mut sys_info = SYSTEM_INFO::default();
+        GetNativeSystemInfo(&mut sys_info);
+        let native_arch = match sys_info.Anonymous.Anonymous.wProcessorArchitecture {
+            PROCESSOR_ARCHITECTURE_AMD64 => Arch::X64,
+            PROCESSOR_ARCHITECTURE_ARM64 => Arch::Arm64,
+            PROCESSOR_ARCHITECTURE_INTEL => Arch::X86,
+            PROCESSOR_ARCHITECTURE_ARM => Arch::Arm,
+            _ => Arch::Unknown,
+        };
+        Kernel32Compat {
+            is_wow64_process2,
+            get_process_information,
+            set_process_information,
+            native_arch,
+        }
+    })
+}
+
+fn arch_from_machine(machine: IMAGE_FILE_MACHINE) -> Arch {
+    if machine == IMAGE_FILE_MACHINE_AMD64 {
+        Arch::X64
+    } else if machine == IMAGE_FILE_MACHINE_I386 {
+        Arch::X86
+    } else if machine == IMAGE_FILE_MACHINE_ARM64 {
+        Arch::Arm64
+    } else if machine == IMAGE_FILE_MACHINE_ARMNT {
+        Arch::Arm
+    } else {
+        Arch::Unknown
+    }
+}
+
+/// Detect process architecture via `IsWow64Process2` when available (Win10 1709+), falling back
+/// to `IsWow64Process` + `GetNativeSystemInfo` on older Windows builds.
+fn query_process_arch(handle: HANDLE) -> Arch {
+    let compat = kernel32_compat();
+    if let Some(is_wow64_process2) = compat.is_wow64_process2 {
+        let mut pm = IMAGE_FILE_MACHINE::default();
+        let mut nm = IMAGE_FILE_MACHINE::default();
+        if unsafe { is_wow64_process2(handle, &mut pm, &mut nm) }.as_bool() {
+            let m = if pm == IMAGE_FILE_MACHINE_UNKNOWN {
+                nm
+            } else {
+                pm
+            };
+            return arch_from_machine(m);
+        }
+    }
+    let mut wow64 = BOOL::default();
+    if unsafe { IsWow64Process(handle, &mut wow64) }.is_ok() {
+        return if wow64.as_bool() {
+            Arch::X86
+        } else {
+            compat.native_arch
+        };
+    }
+    Arch::Unknown
+}
 
 /// Details that do not change during the lifetime of a process. Looking them up needs several
 /// system calls (and disk access for the version resource), so it happens once per process,
@@ -422,27 +528,8 @@ impl ProcessSampler {
                 info.exe = Arc::from(exe.as_str());
             }
 
-            // Architecture
-            let mut pm = IMAGE_FILE_MACHINE::default();
-            let mut nm = IMAGE_FILE_MACHINE::default();
-            if IsWow64Process2(h.raw(), &mut pm, Some(&mut nm)).is_ok() {
-                let m = if pm == IMAGE_FILE_MACHINE_UNKNOWN {
-                    nm
-                } else {
-                    pm
-                };
-                info.arch = if m == IMAGE_FILE_MACHINE_AMD64 {
-                    Arch::X64
-                } else if m == IMAGE_FILE_MACHINE_I386 {
-                    Arch::X86
-                } else if m == IMAGE_FILE_MACHINE_ARM64 {
-                    Arch::Arm64
-                } else if m == IMAGE_FILE_MACHINE_ARMNT {
-                    Arch::Arm
-                } else {
-                    Arch::Unknown
-                };
-            }
+            // Architecture (uses IsWow64Process2 when available, falling back to IsWow64Process)
+            info.arch = query_process_arch(h.raw());
 
             // Command line (Windows 8.1+)
             info.cmdline = Arc::from(query_cmdline(h.raw()).as_str());
@@ -579,6 +666,9 @@ fn query_priority(pid: u32) -> Option<Priority> {
 
 /// Is "efficiency mode" (EcoQoS power throttling) enabled for the process?
 fn query_efficiency(pid: u32) -> bool {
+    let Some(get_process_information) = kernel32_compat().get_process_information else {
+        return false;
+    };
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
@@ -589,13 +679,13 @@ fn query_efficiency(pid: u32) -> bool {
             ControlMask: 0,
             StateMask: 0,
         };
-        GetProcessInformation(
+        get_process_information(
             h.raw(),
             ProcessPowerThrottling,
             &mut state as *mut _ as *mut c_void,
             size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         )
-        .is_ok()
+        .as_bool()
             && state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0
     }
 }
@@ -699,13 +789,17 @@ pub fn set_efficiency(pid: u32, on: bool) -> Result<(), String> {
         },
     };
     unsafe {
-        SetProcessInformation(
-            h.raw(),
-            ProcessPowerThrottling,
-            &state as *const _ as *const c_void,
-            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-        .map_err(|e| err_msg(&e))?;
+        if let Some(set_process_information) = kernel32_compat().set_process_information
+            && !set_process_information(
+                h.raw(),
+                ProcessPowerThrottling,
+                &state as *const _ as *const c_void,
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+            .as_bool()
+        {
+            return Err(err_msg(&windows::core::Error::from_thread()));
+        }
         SetPriorityClass(
             h.raw(),
             if on {
@@ -853,5 +947,30 @@ pub fn is_elevated() -> bool {
         )
         .is_ok()
             && elev.TokenIsElevated != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_pe_machine_types_to_arch() {
+        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_AMD64), Arch::X64);
+        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_I386), Arch::X86);
+        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_ARM64), Arch::Arm64);
+        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_ARMNT), Arch::Arm);
+        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_UNKNOWN), Arch::Unknown);
+    }
+
+    #[test]
+    fn queries_current_process_architecture() {
+        let arch = query_process_arch(unsafe { GetCurrentProcess() });
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(arch, Arch::X64);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(arch, Arch::Arm64);
+        #[cfg(target_arch = "x86")]
+        assert_eq!(arch, Arch::X86);
     }
 }

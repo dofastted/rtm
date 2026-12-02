@@ -296,6 +296,8 @@ pub struct Settings {
     pub confirm_end_process: bool,
     /// Sample GPU counters (the most expensive data source).
     pub monitor_gpu: bool,
+    /// Use GPU hardware acceleration for the window (off = prefer software rendering / WARP).
+    pub hardware_acceleration: bool,
     /// Names of the visible columns on the Details tab (empty = defaults).
     pub details_columns: Vec<String>,
     /// Embedded live status bar on the Windows taskbar.
@@ -344,6 +346,7 @@ impl Default for Settings {
             show_kernel_times: false,
             confirm_end_process: true,
             monitor_gpu: true,
+            hardware_acceleration: true,
             details_columns: Vec::new(),
             taskbar: TaskbarStyle::Graph,
             meter_metrics: MeterMetrics::default(),
@@ -482,5 +485,11 @@ mod tests {
             "Segoe UI Variable Text"
         );
         assert_eq!(strip_font_weight_suffix("Light"), "Light");
+    }
+
+    #[test]
+    fn hardware_acceleration_defaults_true_for_older_settings_json() {
+        let loaded: Settings = serde_json::from_str("{}").expect("valid empty settings json");
+        assert!(loaded.hardware_acceleration);
     }
 }

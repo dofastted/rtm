@@ -5,11 +5,13 @@ use super::util::{err_msg, from_wide_buf, pcwstr, wide};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
+use windows::Win32::Foundation::{HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
@@ -176,28 +178,39 @@ pub fn restart_elevated() -> Result<(), String> {
 }
 
 /// Returns false when another instance is already running (and brings it to the front).
+///
+/// Uses `CreateMutexExW` with `SYNCHRONIZATION_SYNCHRONIZE` (not `MUTEX_ALL_ACCESS`) so a
+/// standard-user launch can open an elevated instance's mutex without `ERROR_ACCESS_DENIED`,
+/// and accepts `WAIT_ABANDONED` so a crash in a previous instance never locks out future launches.
 pub fn acquire_single_instance(wait_for_previous: bool) -> bool {
     let name = wide("Local\\RustTaskManager.SingleInstance");
-    for attempt in 0..20 {
-        unsafe {
-            let handle = CreateMutexW(None, true, pcwstr(&name));
-            let already = GetLastError() == ERROR_ALREADY_EXISTS;
-            match handle {
-                Ok(h) if !already => {
-                    // Keep the mutex for the lifetime of the process.
-                    std::mem::forget(super::util::Handle(h));
+    let wait_ms = if wait_for_previous { 3_000 } else { 0 };
+    unsafe {
+        match CreateMutexExW(
+            None,
+            pcwstr(&name),
+            Default::default(),
+            SYNCHRONIZATION_SYNCHRONIZE.0,
+        ) {
+            Ok(h) => {
+                let guard = super::util::Handle(h);
+                let waited = WaitForSingleObject(guard.raw(), wait_ms);
+                if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+                    // Keep the owned mutex handle for the lifetime of the process.
+                    std::mem::forget(guard);
                     return true;
                 }
-                Ok(h) => drop(super::util::Handle(h)),
-                Err(_) => return true,
+                drop(guard);
+            }
+            Err(_) => {
+                // If opening the mutex fails (for example under a custom DACL), only treat it as
+                // another running instance when a responsive window is actually present.
+                let hwnd = main_hwnd();
+                if hwnd.0.is_null() || IsHungAppWindow(hwnd).as_bool() {
+                    return true;
+                }
             }
         }
-        if wait_for_previous && attempt < 19 {
-            // The un-elevated instance that started us is still shutting down.
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            continue;
-        }
-        break;
     }
     let hwnd = main_hwnd();
     if hwnd.0.is_null() {

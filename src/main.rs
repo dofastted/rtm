@@ -8,6 +8,7 @@ compile_error!(
 
 mod app;
 mod collector;
+mod graphics;
 mod i18n;
 mod i18n_table;
 mod install;
@@ -84,6 +85,7 @@ fn main() {
     }
     let mut opts = app::Options {
         start_hidden: args.iter().any(|a| a == "--tray"),
+        software_rendering: args.iter().any(|a| a == "--software"),
         ..Default::default()
     };
     for a in &args {

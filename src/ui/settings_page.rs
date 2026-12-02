@@ -883,6 +883,16 @@ impl State {
                 )),
                 &mut env.settings.monitor_gpu,
             );
+            changed |= rows.toggle(
+                tr("Hardware acceleration"),
+                Some(tr(
+                    "Use GPU rendering for the window. Turn off to use software rendering (takes effect after restart).",
+                )),
+                &mut env.settings.hardware_acceleration,
+            );
+            if let Some(renderer) = crate::graphics::active_renderer() {
+                rows.value(tr("Graphics renderer"), &renderer);
+            }
 
             let snap = env.snap;
             let t = &snap.timings;

@@ -504,4 +504,8 @@ pub static TABLE: &[(&str, &str, &str)] = &[
     ("Install now", "立即安装", "今すぐインストール"),
     ("Open on GitHub", "打开 GitHub", "GitHub を開く"),
     ("Hide", "后台下载", "バックグラウンド"),
+    ("Hardware acceleration", "硬件加速", "ハードウェア アクセラレーション"),
+    ("Use GPU rendering for the window. Turn off to use software rendering (takes effect after restart).", "使用 GPU 渲染窗口。关闭后改用软件渲染（重启后生效）。", "ウィンドウの描画に GPU を使用します。オフにするとソフトウェア レンダリングを使用します（再起動後に有効）。"),
+    ("Graphics renderer", "图形渲染器", "グラフィックス レンダラー"),
+    ("{0}\n\nDiagnostics saved to {1}", "{0}\n\n诊断信息已保存到 {1}", "{0}\n\n診断ログを {1} に保存しました"),
 ];
