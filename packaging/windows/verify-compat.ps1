@@ -175,14 +175,14 @@ if ($imports.ContainsKey("comctl32.dll")) {
 }
 
 # 4. Verify Load Config DependentLoadFlags includes 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32).
-# IMAGE_LOAD_CONFIG_DIRECTORY64: DependentLoadFlags (WORD) is at offset 0xC0 (192).
-# IMAGE_LOAD_CONFIG_DIRECTORY32: DependentLoadFlags (WORD) is at offset 0x84 (132).
+# IMAGE_LOAD_CONFIG_DIRECTORY64: DependentLoadFlags (WORD) is at offset 0x4E (78).
+# IMAGE_LOAD_CONFIG_DIRECTORY32: DependentLoadFlags (WORD) is at offset 0x36 (54).
 $loadCfgDir = Get-Directory 10
 $depFlags = $null
 if ($loadCfgDir.Rva -ne 0) {
     $cfgAt = Rva-ToOffset $loadCfgDir.Rva
     $cfgSize = Read-U32 $bytes $cfgAt
-    $depOff = if ($isPe32Plus) { 0xC0 } else { 0x84 }
+    $depOff = if ($isPe32Plus) { 0x4E } else { 0x36 }
     if ($cfgSize -ge ($depOff + 2)) {
         $depFlags = Read-U16 $bytes ($cfgAt + $depOff)
     }
