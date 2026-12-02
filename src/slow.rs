@@ -5,6 +5,7 @@
 use crate::model::GpuInfo;
 use crate::sys::gpu::{GpuSampler, ProcGpu};
 use crate::sys::pdh;
+use crate::sys::perf::CpuSpeed;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +15,8 @@ use std::time::{Duration, Instant};
 pub struct SlowData {
     pub gpus: Vec<GpuInfo>,
     pub proc_gpu: HashMap<u32, ProcGpu>,
-    /// "% Processor Performance" of all processors.
-    pub cpu_speed_pct: Option<f64>,
+    /// Real-time CPU clock speed from PDH ("Actual Frequency" or "% Processor Performance").
+    pub cpu_speed: Option<CpuSpeed>,
     /// Cost of the last collection in milliseconds.
     pub cost_ms: f32,
 }
@@ -54,10 +55,17 @@ impl SlowCounters {
     fn run(&self) {
         let mut gpu = GpuSampler::new();
         let query = pdh::Query::new();
-        let speed = query
+        // Prefer "Actual Frequency" (Windows 11+): it reports the OS-measured active-weighted
+        // clock directly in MHz and handles heterogeneous P/E/LPE cores accurately. Keep
+        // "% Processor Performance" as fallback for older Windows builds and VMs.
+        let actual_freq = query
+            .as_ref()
+            .and_then(|q| q.add("\\Processor Information(_Total)\\Actual Frequency"));
+        let speed_pct = query
             .as_ref()
             .and_then(|q| q.add("\\Processor Information(_Total)\\% Processor Performance"));
-        if let Some(q) = &query {
+        let has_speed = actual_freq.is_some() || speed_pct.is_some();
+        if has_speed && let Some(q) = &query {
             q.collect();
         }
 
@@ -66,14 +74,26 @@ impl SlowCounters {
             if self.active.load(Ordering::Relaxed) || first {
                 let t = Instant::now();
                 let (gpus, proc_gpu) = gpu.sample();
-                let cpu_speed_pct = match (&query, &speed) {
-                    (Some(q), Some(c)) if q.collect() => c.value(),
-                    _ => None,
+                let cpu_speed = if has_speed && query.as_ref().is_some_and(|q| q.collect()) {
+                    actual_freq
+                        .as_ref()
+                        .and_then(|c| c.value())
+                        .filter(|&mhz| mhz > 10.0)
+                        .map(CpuSpeed::Mhz)
+                        .or_else(|| {
+                            speed_pct
+                                .as_ref()
+                                .and_then(|c| c.value())
+                                .filter(|&pct| pct > 1.0)
+                                .map(CpuSpeed::Pct)
+                        })
+                } else {
+                    None
                 };
                 let data = SlowData {
                     gpus,
                     proc_gpu,
-                    cpu_speed_pct,
+                    cpu_speed,
                     cost_ms: t.elapsed().as_secs_f32() * 1000.0,
                 };
                 if let Ok(mut d) = self.data.lock() {

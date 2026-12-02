@@ -1,6 +1,6 @@
 //! CPU and memory sampling.
 
-use super::nt::{self, MemoryListInformation, ProcessorPerformance};
+use super::nt::{self, MemoryListInformation, ProcessorPerformance, ProcessorPowerInformation};
 use super::reg::Key;
 use crate::model::{CpuInfo, HISTORY_LEN, MemInfo, MemLists, push_hist};
 use std::ffi::c_void;
@@ -59,6 +59,15 @@ fn kernel_counts() -> KernelCounts {
 // CPU
 // ---------------------------------------------------------------------------------------------
 
+/// Real-time CPU clock speed sample from PDH performance counters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CpuSpeed {
+    /// Direct OS-measured frequency in MHz (`\Processor Information(_Total)\Actual Frequency`).
+    Mhz(f64),
+    /// Percentage of nominal frequency (`\Processor Information(_Total)\% Processor Performance`).
+    Pct(f64),
+}
+
 pub struct CpuSampler {
     info: CpuInfo,
     prev: Vec<ProcessorPerformance>,
@@ -72,6 +81,7 @@ impl CpuSampler {
             ..Default::default()
         };
 
+        let mut reg_mhz = None;
         if let Some(k) = Key::open_read(
             HKEY_LOCAL_MACHINE,
             "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
@@ -81,8 +91,12 @@ impl CpuSampler {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            info.base_mhz = k.get_u32("~MHz").unwrap_or(0) as f64;
+            reg_mhz = k.get_u32("~MHz");
         }
+        // Prefer the OS power manager's nominal MaxMhz over registry `~MHz`: on modern Intel
+        // hybrid/Core Ultra CPUs, `~MHz` reflects the TSC reference frequency rather than the
+        // actual nominal base clock.
+        info.base_mhz = pick_base_mhz(&query_processor_max_mhz(logical), reg_mhz);
         info.speed_mhz = info.base_mhz;
         read_topology(&mut info);
         if info.cores == 0 {
@@ -102,9 +116,8 @@ impl CpuSampler {
         }
     }
 
-    /// `speed_pct` is the "% Processor Performance" counter (effective clock speed relative to the
-    /// base speed), sampled on the slow-counter thread; `None` when unavailable.
-    pub fn sample(&mut self, speed_pct: Option<f64>) -> CpuInfo {
+    /// `speed` is sampled on the slow-counter thread; `None` when unavailable.
+    pub fn sample(&mut self, speed: Option<CpuSpeed>) -> CpuInfo {
         let n = self.info.logical as usize;
         let mut cur = vec![ProcessorPerformance::default(); n];
         let mut ret = 0u32;
@@ -150,11 +163,8 @@ impl CpuSampler {
             self.prev = cur;
         }
 
-        if let Some(pct) = speed_pct
-            && pct > 1.0
-            && self.info.base_mhz > 0.0
-        {
-            self.info.speed_mhz = self.info.base_mhz * pct / 100.0;
+        if let Some(mhz) = resolve_speed_mhz(self.info.base_mhz, speed) {
+            self.info.speed_mhz = mhz;
         }
 
         let k = kernel_counts();
@@ -174,6 +184,58 @@ impl CpuSampler {
             push_hist(&mut self.info.hist_cores_kernel[i], kk);
         }
         self.info.clone()
+    }
+}
+
+/// Query each logical processor's nominal `MaxMhz` via `CallNtPowerInformation`.
+fn query_processor_max_mhz(logical: u32) -> Vec<u32> {
+    let mut count = logical.max(1) as usize;
+    while count <= 1024 {
+        let mut buf = vec![ProcessorPowerInformation::default(); count];
+        let status = unsafe {
+            nt::CallNtPowerInformation(
+                nt::POWER_PROCESSOR_INFORMATION,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * size_of::<ProcessorPowerInformation>()) as u32,
+            )
+        };
+        if status >= 0 {
+            return buf
+                .into_iter()
+                .map(|p| p.max_mhz)
+                .filter(|&mhz| mhz > 0)
+                .collect();
+        }
+        if status != nt::STATUS_BUFFER_TOO_SMALL {
+            break;
+        }
+        count *= 2;
+    }
+    Vec::new()
+}
+
+/// Pick the reported CPU base frequency in MHz: highest nominal `MaxMhz` across cores (matching
+/// Task Manager on both homogeneous and hybrid CPUs), falling back to registry `~MHz`.
+fn pick_base_mhz(power_max_mhz: &[u32], reg_mhz: Option<u32>) -> f64 {
+    power_max_mhz
+        .iter()
+        .copied()
+        .filter(|&mhz| mhz > 0)
+        .max()
+        .or(reg_mhz)
+        .unwrap_or(0) as f64
+}
+
+/// Resolve real-time clock speed in MHz from a PDH sample.
+fn resolve_speed_mhz(base_mhz: f64, speed: Option<CpuSpeed>) -> Option<f64> {
+    match speed? {
+        CpuSpeed::Mhz(mhz) if mhz.is_finite() && mhz > 10.0 => Some(mhz),
+        CpuSpeed::Pct(pct) if pct.is_finite() && pct > 1.0 && base_mhz > 0.0 => {
+            Some(base_mhz * pct / 100.0)
+        }
+        _ => None,
     }
 }
 
@@ -347,5 +409,66 @@ fn read_smbios_memory(info: &mut MemInfo) {
             p += 1;
         }
         pos = p + 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_base_mhz_prefers_power_info_over_registry() {
+        // Hybrid CPU (e.g. Core Ultra X7 358H): P-cores 1900 MHz, E/LPE-cores 1500 MHz,
+        // while registry ~MHz reports the 3686 MHz TSC reference clock.
+        let power = [1900, 1900, 1900, 1900, 1500, 1500, 1500, 1500];
+        assert_eq!(pick_base_mhz(&power, Some(3686)), 1900.0);
+    }
+
+    #[test]
+    fn pick_base_mhz_falls_back_to_registry() {
+        assert_eq!(pick_base_mhz(&[], Some(3600)), 3600.0);
+        assert_eq!(pick_base_mhz(&[0, 0], Some(3600)), 3600.0);
+        assert_eq!(pick_base_mhz(&[], None), 0.0);
+    }
+
+    #[test]
+    fn resolve_speed_mhz_uses_direct_actual_frequency() {
+        assert_eq!(
+            resolve_speed_mhz(1900.0, Some(CpuSpeed::Mhz(2962.3))),
+            Some(2962.3)
+        );
+        // Works even if base_mhz is unavailable.
+        assert_eq!(
+            resolve_speed_mhz(0.0, Some(CpuSpeed::Mhz(2400.0))),
+            Some(2400.0)
+        );
+    }
+
+    #[test]
+    fn resolve_speed_mhz_scales_pct_by_base() {
+        assert_eq!(
+            resolve_speed_mhz(1900.0, Some(CpuSpeed::Pct(150.0))),
+            Some(2850.0)
+        );
+        assert_eq!(resolve_speed_mhz(0.0, Some(CpuSpeed::Pct(150.0))), None);
+    }
+
+    #[test]
+    fn resolve_speed_mhz_ignores_invalid_values() {
+        assert_eq!(resolve_speed_mhz(1900.0, None), None);
+        assert_eq!(resolve_speed_mhz(1900.0, Some(CpuSpeed::Mhz(0.0))), None);
+        assert_eq!(
+            resolve_speed_mhz(1900.0, Some(CpuSpeed::Mhz(f64::NAN))),
+            None
+        );
+        assert_eq!(
+            resolve_speed_mhz(1900.0, Some(CpuSpeed::Mhz(f64::INFINITY))),
+            None
+        );
+        assert_eq!(resolve_speed_mhz(1900.0, Some(CpuSpeed::Pct(0.5))), None);
+        assert_eq!(
+            resolve_speed_mhz(1900.0, Some(CpuSpeed::Pct(f64::NAN))),
+            None
+        );
     }
 }

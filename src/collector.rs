@@ -546,7 +546,7 @@ impl Sampler {
 
         // 4. System-wide counters: all cheap, sampled every tick so the graphs have no gaps.
         let t = Instant::now();
-        let cpu = self.cpu.sample(slow.cpu_speed_pct);
+        let cpu = self.cpu.sample(slow.cpu_speed);
         let mem = self.mem.sample(compressed);
         parts.push(("CPU + memory", ms(t)));
         let t = Instant::now();

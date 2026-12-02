@@ -7,6 +7,7 @@ windows::core::link!("ntdll.dll" "system" fn NtQuerySystemInformation(class: u32
 windows::core::link!("ntdll.dll" "system" fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32);
 windows::core::link!("ntdll.dll" "system" fn NtSuspendProcess(process: HANDLE) -> i32);
 windows::core::link!("ntdll.dll" "system" fn NtResumeProcess(process: HANDLE) -> i32);
+windows::core::link!("powrprof.dll" "system" fn CallNtPowerInformation(level: u32, input: *const c_void, input_len: u32, output: *mut c_void, output_len: u32) -> i32);
 
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 pub const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
@@ -17,6 +18,7 @@ pub const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
 pub const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
 
 pub const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+pub const POWER_PROCESSOR_INFORMATION: u32 = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -132,3 +134,19 @@ pub struct MemoryListInformation {
     pub repurposed_pages_by_priority: [usize; 8],
     pub modified_page_count_page_file: usize,
 }
+
+/// `PROCESSOR_POWER_INFORMATION` (one per logical processor, via `CallNtPowerInformation`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessorPowerInformation {
+    pub number: u32,
+    pub max_mhz: u32,
+    pub current_mhz: u32,
+    pub mhz_limit: u32,
+    pub max_idle_state: u32,
+    pub current_idle_state: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ProcessorPowerInformation>() == 24);
+};
