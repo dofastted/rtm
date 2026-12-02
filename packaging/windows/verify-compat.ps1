@@ -196,8 +196,7 @@ if ($null -eq $depFlags) {
 }
 
 if ($errors.Count -gt 0) {
-    Write-Error ("Windows compatibility check failed for ${resolved}:`n - " + ($errors -join "`n - "))
-    exit 1
+    throw ("Windows compatibility check failed for ${resolved}:`n - " + ($errors -join "`n - "))
 }
 
 $flagsText = if ($null -eq $depFlags) { "none (skipped)" } else { "0x{0:X4}" -f $depFlags }

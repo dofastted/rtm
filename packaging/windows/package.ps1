@@ -21,9 +21,6 @@ $resolvedExe = (Resolve-Path $ExePath).Path
 
 # 0. Verify Windows runtime/import compatibility before packaging
 & (Join-Path $PSScriptRoot "verify-compat.ps1") -ExePath $resolvedExe
-if ($LASTEXITCODE -ne 0) {
-    throw "Windows PE compatibility check failed for $resolvedExe"
-}
 $resolvedOut = if ([System.IO.Path]::IsPathRooted($OutDir)) {
     $OutDir
 } else {
