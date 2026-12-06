@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1
+
+Fixed
+- Fixed **Restart as administrator** keeping the existing non-elevated instance alive in the system tray when `Close to tray` is enabled (`Action::RestartElevated` now marks the app as quitting cleanly and widens single-instance handoff to 8 s so the elevated process always takes over).
+- Fixed mixed-DPI multi-monitor freezes, `Win+Shift+Arrow` straddling the monitor seam, and `egui-wgpu` staging buffer panics when dragging across displays with different scaling factors (e.g. 4K + 1080p) by subclassing the root Win32 window to honor Windows' `WM_DPICHANGED` suggested rect, block re-entrant DPI loops, and clamp runaway swapchain dimensions.
+- Aligned total **CPU** and **Disk** percentages with Windows Task Manager: CPU usage now reads PDH `% Processor Utility` / `% Privileged Utility` (decoupled from GPU monitoring, with seamless `NtQuerySystemInformation` fallback) so Turbo Boost and dynamic clock scaling match Task Manager, and overall Disk percentage averages all physical disks with performance counters consistently across the Processes header, navigation rail, and taskbar meter.
+- Bundled the UTF-8 BOM Simplified Chinese translation (`ChineseSimplified.isl`) in the Inno Setup installer and added UTF-8 BOM to `rtm.iss` so Simplified Chinese is always available alongside English and Japanese during installation.
+
 ## 0.7.0
 
 Added
