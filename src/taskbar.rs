@@ -431,11 +431,8 @@ impl BarSample {
             .filter(|g| g.has_counters)
             .max_by(|a, b| a.usage.total_cmp(&b.usage))
             .or_else(|| p.gpus.first());
-        let disk = p
-            .disks
-            .iter()
-            .filter(|d| d.has_perf)
-            .max_by(|a, b| a.active_pct.total_cmp(&b.active_pct));
+        let disk_pct = p.disk_total_pct();
+        let disk_hist = p.disk_total_hist();
         let disk_read_bps: f64 = p.disks.iter().map(|d| d.read_bps).sum();
         let disk_write_bps: f64 = p.disks.iter().map(|d| d.write_bps).sum();
 
@@ -458,8 +455,8 @@ impl BarSample {
             mem_used: p.mem.in_use(),
             mem_total: p.mem.total,
             mem_hist: p.mem.hist_used_pct.clone(),
-            disk_pct: disk.map(|d| d.active_pct.clamp(0.0, 100.0)),
-            disk_hist: disk.map(|d| d.hist_active.clone()).unwrap_or_default(),
+            disk_pct,
+            disk_hist,
             disk_read_bps,
             disk_write_bps,
         }

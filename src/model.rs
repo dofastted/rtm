@@ -354,6 +354,55 @@ pub struct Perf {
     pub gpus: Vec<GpuInfo>,
 }
 
+impl Perf {
+    /// Overall disk active percentage across all physical disks with performance counters,
+    /// matching Windows Task Manager's `\PhysicalDisk(_Total)` average semantics.
+    pub fn disk_total_pct(&self) -> Option<f32> {
+        let mut sum = 0.0f32;
+        let mut count = 0u32;
+        for d in &self.disks {
+            if d.has_perf {
+                sum += d.active_pct.clamp(0.0, 100.0);
+                count += 1;
+            }
+        }
+        (count > 0).then(|| (sum / count as f32).clamp(0.0, 100.0))
+    }
+
+    /// Right-aligned element-wise average of `hist_active` across all disks with performance
+    /// counters, keeping the Processes header, nav rail sparkline, and taskbar meter consistent.
+    pub fn disk_total_hist(&self) -> Vec<f32> {
+        let mut sum = [0.0f32; HISTORY_LEN];
+        let mut counts = [0u32; HISTORY_LEN];
+        let mut longest = 0usize;
+        for d in &self.disks {
+            if !d.has_perf {
+                continue;
+            }
+            let n = d.hist_active.len().min(HISTORY_LEN);
+            longest = longest.max(n);
+            let start = HISTORY_LEN - n;
+            for (i, &v) in d.hist_active[d.hist_active.len() - n..].iter().enumerate() {
+                sum[start + i] += v.clamp(0.0, 100.0);
+                counts[start + i] += 1;
+            }
+        }
+        if longest == 0 {
+            return Vec::new();
+        }
+        let start = HISTORY_LEN - longest;
+        (start..HISTORY_LEN)
+            .map(|i| {
+                if counts[i] > 0 {
+                    (sum[i] / counts[i] as f32).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ServiceState {
     #[default]
@@ -548,5 +597,37 @@ mod tests {
         assert_eq!(Priority::from_base(10), Priority::AboveNormal);
         assert_eq!(Priority::from_base(13), Priority::High);
         assert_eq!(Priority::from_base(24), Priority::Realtime);
+    }
+
+    #[test]
+    fn disk_total_averages_perf_disks_only() {
+        let perf = Perf {
+            disks: vec![
+                DiskInfo {
+                    index: 0,
+                    has_perf: true,
+                    active_pct: 94.0,
+                    hist_active: vec![80.0, 94.0],
+                    ..Default::default()
+                },
+                DiskInfo {
+                    index: 1,
+                    has_perf: true,
+                    active_pct: 0.0,
+                    hist_active: vec![10.0, 0.0],
+                    ..Default::default()
+                },
+                DiskInfo {
+                    index: 2,
+                    has_perf: false,
+                    active_pct: 100.0,
+                    hist_active: vec![100.0, 100.0],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(perf.disk_total_pct(), Some(47.0));
+        assert_eq!(perf.disk_total_hist(), vec![45.0, 47.0]);
     }
 }

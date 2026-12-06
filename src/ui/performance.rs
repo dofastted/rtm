@@ -79,17 +79,19 @@ pub fn vitals(snap: &Snapshot) -> Vec<Vital> {
             resource: Resource::Memory,
         },
     ];
-    if let Some(d) = p
-        .disks
-        .iter()
-        .filter(|d| d.has_perf)
-        .max_by(|a, b| a.active_pct.total_cmp(&b.active_pct))
-    {
+    if let Some(disk_pct) = p.disk_total_pct() {
+        let busiest = p
+            .disks
+            .iter()
+            .filter(|d| d.has_perf)
+            .max_by(|a, b| a.active_pct.total_cmp(&b.active_pct))
+            .map(|d| d.index)
+            .unwrap_or(0);
         v.push(Vital {
-            sel: PerfSel::Disk(d.index),
+            sel: PerfSel::Disk(busiest),
             label: tr("Disk"),
-            value: format!("{:.0}%", d.active_pct),
-            hist: d.hist_active.clone(),
+            value: format!("{disk_pct:.0}%"),
+            hist: p.disk_total_hist(),
             max: 100.0,
             resource: Resource::Disk,
         });

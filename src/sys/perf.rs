@@ -102,12 +102,23 @@ impl CpuSampler {
         }
     }
 
-    /// `speed_pct` is the "% Processor Performance" counter (effective clock speed relative to the
-    /// base speed), sampled on the slow-counter thread; `None` when unavailable.
-    pub fn sample(&mut self, speed_pct: Option<f64>) -> CpuInfo {
+    /// `speed_pct`, `utility_pct`, and `privileged_pct` come from PDH
+    /// `\Processor Information(_Total)` counters sampled on the slow-counter thread.
+    ///
+    /// When `% Processor Utility` is available, it is used for overall CPU usage (clamped to
+    /// `0..=100%`) so the readout matches Windows Task Manager under Turbo Boost / frequency
+    /// scaling; otherwise we seamlessly fall back to `NtQuerySystemInformation` idle deltas.
+    pub fn sample(
+        &mut self,
+        speed_pct: Option<f64>,
+        utility_pct: Option<f64>,
+        privileged_pct: Option<f64>,
+    ) -> CpuInfo {
         let n = self.info.logical as usize;
         let mut cur = vec![ProcessorPerformance::default(); n];
         let mut ret = 0u32;
+        let mut nt_usage = self.info.usage;
+        let mut nt_kernel = self.info.kernel;
         let status = unsafe {
             nt::NtQuerySystemInformation(
                 nt::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
@@ -140,15 +151,21 @@ impl CpuSampler {
                 }
             }
             if sum_total > 0 {
-                self.info.usage =
+                nt_usage =
                     (100.0 * (1.0 - sum_idle as f64 / sum_total as f64)).clamp(0.0, 100.0) as f32;
-                self.info.kernel =
+                nt_kernel =
                     (100.0 * sum_kernel as f64 / sum_total as f64).clamp(0.0, 100.0) as f32;
+                self.info.usage = nt_usage;
+                self.info.kernel = nt_kernel;
             }
             self.info.per_core = per_core;
             self.info.per_core_kernel = per_core_kernel;
             self.prev = cur;
         }
+
+        let (usage, kernel) = resolve_cpu_usage(nt_usage, nt_kernel, utility_pct, privileged_pct);
+        self.info.usage = usage;
+        self.info.kernel = kernel;
 
         if let Some(pct) = speed_pct
             && pct > 1.0
@@ -175,6 +192,29 @@ impl CpuSampler {
         }
         self.info.clone()
     }
+}
+
+/// Prefer PDH `% Processor Utility` / `% Privileged Utility` when available (matching Windows Task
+/// Manager under Turbo Boost / dynamic frequency scaling), falling back to `NtQuerySystemInformation`
+/// idle deltas when PDH counters are unavailable.
+fn resolve_cpu_usage(
+    nt_usage: f32,
+    nt_kernel: f32,
+    utility_pct: Option<f64>,
+    privileged_pct: Option<f64>,
+) -> (f32, f32) {
+    let nt_u = nt_usage.clamp(0.0, 100.0);
+    let nt_k = nt_kernel.clamp(0.0, nt_u);
+    let Some(u) = utility_pct.filter(|v| v.is_finite()) else {
+        return (nt_u, nt_k);
+    };
+    let usage = u.clamp(0.0, 100.0) as f32;
+    let kernel = match privileged_pct.filter(|v| v.is_finite()) {
+        Some(k) => (k.clamp(0.0, 100.0) as f32).min(usage),
+        None if nt_u > 0.0 => (usage * (nt_k / nt_u)).clamp(0.0, usage),
+        None => nt_k.min(usage),
+    };
+    (usage, kernel)
 }
 
 fn read_topology(info: &mut CpuInfo) {
@@ -347,5 +387,35 @@ fn read_smbios_memory(info: &mut MemInfo) {
             p += 1;
         }
         pos = p + 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_cpu_usage;
+
+    #[test]
+    fn prefers_pdh_processor_utility_and_clamps_turbo_over_100() {
+        assert_eq!(
+            resolve_cpu_usage(5.0, 2.0, Some(11.4), Some(4.2)),
+            (11.4, 4.2)
+        );
+        assert_eq!(
+            resolve_cpu_usage(80.0, 20.0, Some(132.5), Some(110.0)),
+            (100.0, 100.0)
+        );
+        // Kernel portion never exceeds total usage even if counters were sampled slightly apart.
+        assert_eq!(
+            resolve_cpu_usage(5.0, 2.0, Some(10.0), Some(14.0)),
+            (10.0, 10.0)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_nt_times_and_scales_kernel_when_privileged_counter_missing() {
+        assert_eq!(resolve_cpu_usage(12.5, 4.0, None, None), (12.5, 4.0));
+        let (u, k) = resolve_cpu_usage(10.0, 2.5, Some(20.0), None);
+        assert_eq!(u, 20.0);
+        assert!((k - 5.0).abs() < 1e-4);
     }
 }
