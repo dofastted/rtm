@@ -1009,11 +1009,7 @@ impl State {
         let perf = &snap.perf;
         let confirm_end = env.settings.confirm_end_process;
         let total_mem = perf.mem.total.max(1) as f32;
-        let disk_total = perf
-            .disks
-            .iter()
-            .map(|d| d.active_pct)
-            .fold(0.0f32, f32::max);
+        let disk_total = perf.disk_total_pct().unwrap_or(0.0);
         let net_total: f64 = perf.nets.iter().map(|n| n.send_bps + n.recv_bps).sum();
         let gpu_total = perf.gpus.iter().map(|g| g.usage).fold(0.0f32, f32::max);
         let has_disk_perf = perf.disks.iter().any(|d| d.has_perf);

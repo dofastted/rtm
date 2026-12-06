@@ -61,7 +61,9 @@ ShowLanguageDialog=auto
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-#if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
+#if FileExists(SourcePath + "Languages\ChineseSimplified.isl")
+Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
+#elif FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 #endif
 #if FileExists(CompilerPath + "Languages\Japanese.isl")
@@ -72,7 +74,7 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 english.TaskReplaceTaskMgr=Use as default Task Manager (replace Ctrl+Shift+Esc)
 english.TaskAutostart=Start automatically with Windows (in taskbar tray)
 english.LaunchApp=Launch Rust Task Manager
-#if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
+#if FileExists(SourcePath + "Languages\ChineseSimplified.isl") || FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
 chinesesimplified.TaskReplaceTaskMgr=设为默认任务管理器（接管 Ctrl+Shift+Esc）
 chinesesimplified.TaskAutostart=随 Windows 自动启动（后台托盘运行）
 chinesesimplified.LaunchApp=启动 Rust Task Manager

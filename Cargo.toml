@@ -1,6 +1,6 @@
 [package]
 name = "rtm"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "A fast replacement for the Windows Task Manager, with a live meter in the taskbar"
 license = "MIT"

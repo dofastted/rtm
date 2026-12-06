@@ -16,14 +16,20 @@ pub struct SlowData {
     pub proc_gpu: HashMap<u32, ProcGpu>,
     /// "% Processor Performance" of all processors.
     pub cpu_speed_pct: Option<f64>,
+    /// "% Processor Utility" of all processors (matches Windows Task Manager's CPU %).
+    pub cpu_utility_pct: Option<f64>,
+    /// "% Privileged Utility" of all processors (kernel portion of Task Manager's CPU %).
+    pub cpu_privileged_pct: Option<f64>,
     /// Cost of the last collection in milliseconds.
     pub cost_ms: f32,
 }
 
 pub struct SlowCounters {
     data: Mutex<Arc<SlowData>>,
-    /// Collect only while someone can see the result.
+    /// Collect CPU PDH counters while the window or taskbar meter is visible.
     pub active: AtomicBool,
+    /// Collect GPU engine counters only when visible and GPU monitoring is enabled.
+    pub gpu_active: AtomicBool,
     pub interval_ms: AtomicU64,
     quit: AtomicBool,
 }
@@ -33,6 +39,7 @@ impl SlowCounters {
         let shared = Arc::new(SlowCounters {
             data: Mutex::new(Arc::new(SlowData::default())),
             active: AtomicBool::new(true),
+            gpu_active: AtomicBool::new(true),
             interval_ms: AtomicU64::new(interval_ms),
             quit: AtomicBool::new(false),
         });
@@ -57,6 +64,12 @@ impl SlowCounters {
         let speed = query
             .as_ref()
             .and_then(|q| q.add("\\Processor Information(_Total)\\% Processor Performance"));
+        let utility = query
+            .as_ref()
+            .and_then(|q| q.add("\\Processor Information(_Total)\\% Processor Utility"));
+        let privileged = query
+            .as_ref()
+            .and_then(|q| q.add("\\Processor Information(_Total)\\% Privileged Utility"));
         if let Some(q) = &query {
             q.collect();
         }
@@ -65,15 +78,25 @@ impl SlowCounters {
         while !self.quit.load(Ordering::Relaxed) {
             if self.active.load(Ordering::Relaxed) || first {
                 let t = Instant::now();
-                let (gpus, proc_gpu) = gpu.sample();
-                let cpu_speed_pct = match (&query, &speed) {
-                    (Some(q), Some(c)) if q.collect() => c.value(),
-                    _ => None,
+                let (gpus, proc_gpu) = if self.gpu_active.load(Ordering::Relaxed) {
+                    gpu.sample()
+                } else {
+                    (Vec::new(), HashMap::new())
+                };
+                let (cpu_speed_pct, cpu_utility_pct, cpu_privileged_pct) = match &query {
+                    Some(q) if q.collect() => (
+                        speed.as_ref().and_then(|c| c.value()),
+                        utility.as_ref().and_then(|c| c.value()),
+                        privileged.as_ref().and_then(|c| c.value()),
+                    ),
+                    _ => (None, None, None),
                 };
                 let data = SlowData {
                     gpus,
                     proc_gpu,
                     cpu_speed_pct,
+                    cpu_utility_pct,
+                    cpu_privileged_pct,
                     cost_ms: t.elapsed().as_secs_f32() * 1000.0,
                 };
                 if let Ok(mut d) = self.data.lock() {

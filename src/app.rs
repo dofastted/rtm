@@ -246,12 +246,20 @@ impl App {
         theme::apply(ctx, theme_override.unwrap_or(settings.theme));
 
         // The tray and a second instance need our window handle to show / hide the window.
+        // Also install the Win32 mixed-DPI `WM_DPICHANGED` fix on the root window.
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(handle) = cc.window_handle()
                 && let RawWindowHandle::Win32(w) = handle.as_raw()
             {
-                shell::set_main_hwnd(w.hwnd.get());
+                let hwnd = w.hwnd.get();
+                shell::set_main_hwnd(hwnd);
+                let max_tex_side = cc
+                    .wgpu_render_state
+                    .as_ref()
+                    .map(|rs| rs.device.limits().max_texture_dimension_2d)
+                    .unwrap_or(8192);
+                sys::windows::install_dpi_fix(hwnd, max_tex_side);
             }
         }
 
@@ -795,7 +803,10 @@ impl App {
                     self.settings_page.invalidate();
                 }
                 Action::RestartElevated => match shell::restart_elevated() {
-                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Ok(()) => {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                     Err(e) => {
                         self.toast(trf("Could not restart as administrator: {0}", &[&e]), true)
                     }

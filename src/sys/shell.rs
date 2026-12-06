@@ -452,7 +452,7 @@ pub fn restart_elevated() -> Result<(), String> {
 /// and accepts `WAIT_ABANDONED` so a crash in a previous instance never locks out future launches.
 pub fn acquire_single_instance(wait_for_previous: bool) -> bool {
     let name = wide("Local\\RustTaskManager.SingleInstance");
-    let wait_ms = if wait_for_previous { 3_000 } else { 0 };
+    let wait_ms = if wait_for_previous { 8_000 } else { 0 };
     unsafe {
         match CreateMutexExW(
             None,

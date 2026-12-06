@@ -451,10 +451,11 @@ impl Sampler {
             self.windows = windows::app_windows();
             parts.push(("App windows", ms(t)));
         }
-        self.slow.active.store(
-            (demand.visible || demand.tray) && demand.gpu,
-            Ordering::Relaxed,
-        );
+        let want_slow = demand.visible || demand.tray;
+        self.slow.active.store(want_slow, Ordering::Relaxed);
+        self.slow
+            .gpu_active
+            .store(want_slow && demand.gpu, Ordering::Relaxed);
         let slow = self.slow.latest();
         if demand.gpu && slow.cost_ms > 0.0 {
             parts.push(("GPU counters (own thread)", slow.cost_ms));
@@ -546,7 +547,11 @@ impl Sampler {
 
         // 4. System-wide counters: all cheap, sampled every tick so the graphs have no gaps.
         let t = Instant::now();
-        let cpu = self.cpu.sample(slow.cpu_speed_pct);
+        let cpu = self.cpu.sample(
+            slow.cpu_speed_pct,
+            slow.cpu_utility_pct,
+            slow.cpu_privileged_pct,
+        );
         let mem = self.mem.sample(compressed);
         parts.push(("CPU + memory", ms(t)));
         let t = Instant::now();
