@@ -33,6 +33,7 @@ pub enum Col {
     Elevated,
     Gpu,
     GpuMemory,
+    GpuDevice,
     IoRead,
     IoWrite,
     PageFaults,
@@ -44,7 +45,7 @@ pub enum Col {
 }
 
 impl Col {
-    pub const ALL: [Col; 27] = [
+    pub const ALL: [Col; 28] = [
         Col::Name,
         Col::Pid,
         Col::Status,
@@ -64,6 +65,7 @@ impl Col {
         Col::Elevated,
         Col::Gpu,
         Col::GpuMemory,
+        Col::GpuDevice,
         Col::IoRead,
         Col::IoWrite,
         Col::PageFaults,
@@ -105,6 +107,7 @@ impl Col {
             Col::Elevated => "Elevated",
             Col::Gpu => "GPU",
             Col::GpuMemory => "Dedicated GPU memory",
+            Col::GpuDevice => "GPU device",
             Col::IoRead => "I/O read bytes",
             Col::IoWrite => "I/O write bytes",
             Col::PageFaults => "Page faults",
@@ -151,7 +154,7 @@ impl Col {
     fn width(self) -> f32 {
         match self {
             Col::Name => 190.0,
-            Col::Description | Col::Company => 230.0,
+            Col::Description | Col::Company | Col::GpuDevice => 230.0,
             Col::ImagePath | Col::CommandLine => 340.0,
             Col::User => 104.0,
             Col::Status => 100.0,
@@ -219,6 +222,7 @@ fn compare_procs(x: &Proc, y: &Proc, col: Col, desc: bool) -> std::cmp::Ordering
         Col::Elevated => x.elevated.cmp(&y.elevated),
         Col::Gpu => x.gpu.partial_cmp(&y.gpu).unwrap_or(Equal),
         Col::GpuMemory => x.gpu_mem.cmp(&y.gpu_mem),
+        Col::GpuDevice => x.gpu_mask.cmp(&y.gpu_mask),
         Col::IoRead => x.io_read_total.cmp(&y.io_read_total),
         Col::IoWrite => x.io_write_total.cmp(&y.io_write_total),
         Col::PageFaults => x.page_faults.cmp(&y.page_faults),
@@ -270,6 +274,7 @@ fn cell_value(p: &Proc, col: Col) -> String {
         Col::Elevated => elevated_text(p).to_string(),
         Col::Gpu => format!("{:.1}", p.gpu),
         Col::GpuMemory => format!("{} K", group_thousands(p.gpu_mem / 1024)),
+        Col::GpuDevice => p.gpu_device.to_string(),
         Col::IoRead => fmt_bytes(p.io_read_total),
         Col::IoWrite => fmt_bytes(p.io_write_total),
         Col::PageFaults => group_thousands(p.page_faults as u64),
@@ -749,6 +754,7 @@ impl State {
                                     &format!("{} K", group_thousands(p.gpu_mem / 1024)),
                                     pal.text,
                                 ),
+                                Col::GpuDevice => cell_text(ui, &p.gpu_device, pal.text),
                                 Col::IoRead => {
                                     right_text(ui, &fmt_bytes(p.io_read_total), pal.text)
                                 }

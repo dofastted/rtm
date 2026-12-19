@@ -160,8 +160,16 @@ pub struct Proc {
 
     /// GPU utilisation of the busiest engine used by this process, percent.
     pub gpu: f32,
+    /// `gpu` per adapter, by [`GpuInfo::index`].
+    pub gpu_split: Vec<f32>,
     pub gpu_engine: Arc<str>,
     pub gpu_mem: u64,
+    /// `gpu_mem` per adapter, by [`GpuInfo::index`].
+    pub gpu_mem_split: Vec<u64>,
+    /// Adapters this process is running on, one bit per [`GpuInfo::index`].
+    pub gpu_mask: u32,
+    /// `gpu_mask` as text, see [`gpu_device_label`].
+    pub gpu_device: Arc<str>,
 
     /// Titles of visible top-level windows owned by this process.
     pub windows: Vec<AppWindow>,
@@ -343,6 +351,20 @@ pub struct GpuInfo {
     pub hist_usage: Vec<f32>,
     pub hist_dedicated: Vec<f32>,
     pub hist_shared: Vec<f32>,
+}
+
+/// Names the adapters in `mask`: the full name when there is one, just the numbers when a
+/// process uses several (the Performance page shows which number is which).
+pub fn gpu_device_label(mask: u32, gpus: &[GpuInfo]) -> String {
+    let used: Vec<&GpuInfo> = gpus.iter().filter(|g| mask & (1 << g.index) != 0).collect();
+    match used.as_slice() {
+        [g] => format!("GPU {} - {}", g.index, g.name),
+        many => many
+            .iter()
+            .map(|g| format!("GPU {}", g.index))
+            .collect::<Vec<_>>()
+            .join(" + "),
+    }
 }
 
 #[derive(Clone, Debug, Default)]

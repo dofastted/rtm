@@ -491,8 +491,12 @@ impl Sampler {
                 && let Some(g) = slow.proc_gpu.get(&p.pid)
             {
                 p.gpu = g.usage;
+                p.gpu_split = g.usage_split.clone();
                 p.gpu_engine = g.engine.clone();
                 p.gpu_mem = g.dedicated;
+                p.gpu_mem_split = g.dedicated_split.clone();
+                p.gpu_mask = g.mask;
+                p.gpu_device = g.device.clone();
             }
             if let Some(map) = &net {
                 let (sent, recv) = map.get(&p.pid).copied().unwrap_or((0, 0));

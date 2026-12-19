@@ -10,16 +10,17 @@ use super::widgets::{
 };
 use super::{Action, Env, build_csv, ci_cmp, header_cell_resp, matches, toggle_sort};
 use crate::i18n::{tr, trf};
-use crate::model::{Priority, Proc, ProcKey, ProcKind, ProcStatus};
+use crate::model::{Priority, Proc, ProcKey, ProcKind, ProcStatus, gpu_device_label};
 use eframe::egui::{self, Sense, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const HEADER_H: f32 = 44.0;
 const ROW_H: f32 = 26.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Col {
     Name,
     Pid,
@@ -29,7 +30,12 @@ pub enum Col {
     Disk,
     Network,
     Gpu,
+    /// Utilisation of one adapter, by index.
+    GpuOn(u8),
     GpuMem,
+    /// Memory on one adapter, by index.
+    GpuMemOn(u8),
+    GpuDevice,
     Threads,
     Handles,
     User,
@@ -48,17 +54,19 @@ impl Col {
         Col::Gpu,
     ];
 
-    const OPTIONAL: [Col; 7] = [
+    const OPTIONAL: [Col; 8] = [
         Col::Pid,
         Col::User,
         Col::Threads,
         Col::Handles,
         Col::GpuMem,
+        Col::GpuDevice,
         Col::Publisher,
         Col::CommandLine,
     ];
 
-    pub const ALL: [Col; 14] = [
+    /// Every column except the per-GPU ones, whose number depends on the PC.
+    pub const ALL: [Col; 15] = [
         Col::Name,
         Col::Pid,
         Col::Status,
@@ -68,6 +76,7 @@ impl Col {
         Col::Network,
         Col::Gpu,
         Col::GpuMem,
+        Col::GpuDevice,
         Col::Threads,
         Col::Handles,
         Col::User,
@@ -75,8 +84,8 @@ impl Col {
         Col::CommandLine,
     ];
 
-    pub fn id(self) -> &'static str {
-        match self {
+    pub fn id(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Col::Name => "name",
             Col::Pid => "pid",
             Col::Status => "status",
@@ -85,19 +94,29 @@ impl Col {
             Col::Disk => "disk",
             Col::Network => "network",
             Col::Gpu => "gpu",
+            Col::GpuOn(i) => return Cow::Owned(format!("gpu_{i}")),
             Col::GpuMem => "gpu_mem",
+            Col::GpuMemOn(i) => return Cow::Owned(format!("gpu_mem_{i}")),
+            Col::GpuDevice => "gpu_device",
             Col::Threads => "threads",
             Col::Handles => "handles",
             Col::User => "user",
             Col::Publisher => "publisher",
             Col::CommandLine => "command_line",
-        }
+        })
     }
 
     pub fn from_id(id: &str) -> Option<Col> {
+        if let Some(i) = id.strip_prefix("gpu_mem_") {
+            return i.parse().ok().map(Col::GpuMemOn);
+        }
+        if let Some(i) = id.strip_prefix("gpu_").and_then(|i| i.parse().ok()) {
+            return Some(Col::GpuOn(i));
+        }
         Col::ALL.iter().copied().find(|c| c.id() == id)
     }
 
+    /// The title in English, as listed in the translation table.
     pub fn label(self) -> &'static str {
         match self {
             Col::Name => "Name",
@@ -108,13 +127,45 @@ impl Col {
             Col::Disk => "Disk",
             Col::Network => "Network",
             Col::Gpu => "GPU",
+            Col::GpuOn(_) => "GPU {0}",
             Col::GpuMem => "GPU memory",
+            Col::GpuMemOn(_) => "GPU {0} memory",
+            Col::GpuDevice => "GPU device",
             Col::Threads => "Threads",
             Col::Handles => "Handles",
             Col::User => "User name",
             Col::Publisher => "Publisher",
             Col::CommandLine => "Command line",
         }
+    }
+
+    /// The title as shown.
+    fn title(self) -> Cow<'static, str> {
+        match self {
+            Col::GpuOn(i) | Col::GpuMemOn(i) => Cow::Owned(trf(self.label(), &[&i])),
+            _ => Cow::Borrowed(tr(self.label())),
+        }
+    }
+
+    /// The optional columns for the column menus, with usage and memory columns for each GPU
+    /// when the PC has several.
+    fn optional(gpu_count: usize) -> Vec<Col> {
+        let mut cols = Col::OPTIONAL.to_vec();
+        if gpu_count > 1 {
+            cols.extend((0..gpu_count as u8).map(Col::GpuOn));
+            cols.extend((0..gpu_count as u8).map(Col::GpuMemOn));
+        }
+        cols
+    }
+
+    /// Where the column goes in the table; per-GPU columns follow their total.
+    fn order(self) -> (Option<usize>, usize) {
+        let (col, nth) = match self {
+            Col::GpuOn(i) => (Col::Gpu, i as usize + 1),
+            Col::GpuMemOn(i) => (Col::GpuMem, i as usize + 1),
+            c => (c, 0),
+        };
+        (Col::ALL.iter().position(|x| *x == col), nth)
     }
 
     fn right_align(self) -> bool {
@@ -126,7 +177,9 @@ impl Col {
                 | Col::Disk
                 | Col::Network
                 | Col::Gpu
+                | Col::GpuOn(_)
                 | Col::GpuMem
+                | Col::GpuMemOn(_)
                 | Col::Threads
                 | Col::Handles
         )
@@ -148,8 +201,10 @@ impl Col {
             Col::Memory => Column::initial(96.0).at_least(64.0),
             Col::Disk => Column::initial(92.0).at_least(64.0),
             Col::Network => Column::initial(96.0).at_least(64.0),
-            Col::Gpu => Column::initial(68.0).at_least(48.0),
+            Col::Gpu | Col::GpuOn(_) => Column::initial(68.0).at_least(48.0),
             Col::GpuMem => Column::initial(96.0).at_least(64.0),
+            Col::GpuMemOn(_) => Column::initial(108.0).at_least(64.0),
+            Col::GpuDevice => Column::initial(210.0).at_least(64.0).clip(true),
             Col::Threads => Column::initial(72.0).at_least(52.0),
             Col::Handles => Column::initial(72.0).at_least(52.0),
             Col::User => Column::initial(112.0).at_least(64.0).clip(true),
@@ -160,24 +215,17 @@ impl Col {
 }
 
 fn resolve_columns(saved_columns: &[String]) -> Vec<Col> {
-    let parsed: Vec<Col> = saved_columns
+    let mut columns: Vec<Col> = saved_columns
         .iter()
         .filter_map(|id| Col::from_id(id))
         .collect();
-    if parsed.is_empty() {
+    if columns.is_empty() {
         return Col::DEFAULT.to_vec();
     }
-    Col::ALL
-        .iter()
-        .copied()
-        .filter(|c| *c == Col::Name || parsed.contains(c))
-        .collect()
-}
-
-fn col_mask(columns: &[Col]) -> u64 {
+    columns.push(Col::Name);
+    columns.sort_by_key(|c| c.order());
+    columns.dedup();
     columns
-        .iter()
-        .fold(0u64, |mask, c| mask | (1u64 << (*c as u32)))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -198,7 +246,11 @@ struct Group {
     disk: f64,
     net: Option<f64>,
     gpu: f32,
+    gpu_split: Vec<f32>,
     gpu_mem: u64,
+    gpu_mem_split: Vec<u64>,
+    gpu_mask: u32,
+    gpu_device: String,
     threads: u64,
     handles: u64,
     pid: Option<u32>,
@@ -309,7 +361,15 @@ fn sort_groups(groups: &mut [Group], sort: (Col, bool)) {
                     .partial_cmp(&b.net.unwrap_or(0.0))
                     .unwrap_or(Ordering::Equal),
                 Col::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(Ordering::Equal),
+                Col::GpuOn(i) => split_usage(&a.gpu_split, a.gpu_mask, i)
+                    .partial_cmp(&split_usage(&b.gpu_split, b.gpu_mask, i))
+                    .unwrap_or(Ordering::Equal),
                 Col::GpuMem => a.gpu_mem.cmp(&b.gpu_mem),
+                Col::GpuMemOn(i) => a
+                    .gpu_mem_split
+                    .get(i as usize)
+                    .cmp(&b.gpu_mem_split.get(i as usize)),
+                Col::GpuDevice => a.gpu_mask.cmp(&b.gpu_mask),
                 Col::Threads => a.threads.cmp(&b.threads),
                 Col::Handles => a.handles.cmp(&b.handles),
                 Col::User => ci_cmp(&a.user, &b.user),
@@ -328,6 +388,19 @@ fn status_text(status: ProcStatus, efficiency: bool) -> String {
         ProcStatus::Suspended => tr("Suspended").to_string(),
         ProcStatus::Running if efficiency => tr("Efficiency mode").to_string(),
         ProcStatus::Running => String::new(),
+    }
+}
+
+/// Utilisation of one GPU; `None` when the process is not running on it.
+fn split_usage(split: &[f32], mask: u32, gpu: u8) -> Option<f32> {
+    (mask & (1 << gpu) != 0).then(|| split.get(gpu as usize).copied().unwrap_or(0.0))
+}
+
+/// Memory on one GPU; blank when the process has none there.
+fn split_mem_text(split: &[u64], gpu: u8) -> String {
+    match split.get(gpu as usize) {
+        Some(&bytes) if bytes > 0 => fmt_mem(bytes),
+        _ => String::new(),
     }
 }
 
@@ -353,6 +426,9 @@ fn group_cell_text(g: &Group, col: Col, has_gpu: bool) -> String {
                 String::new()
             }
         }
+        Col::GpuOn(i) => split_usage(&g.gpu_split, g.gpu_mask, i)
+            .map(fmt_pct)
+            .unwrap_or_default(),
         Col::GpuMem => {
             if has_gpu || g.gpu_mem > 0 {
                 fmt_mem(g.gpu_mem)
@@ -360,6 +436,8 @@ fn group_cell_text(g: &Group, col: Col, has_gpu: bool) -> String {
                 String::new()
             }
         }
+        Col::GpuMemOn(i) => split_mem_text(&g.gpu_mem_split, i),
+        Col::GpuDevice => g.gpu_device.clone(),
         Col::Threads => g.threads.to_string(),
         Col::Handles => g.handles.to_string(),
         Col::User => g.user.clone(),
@@ -387,6 +465,9 @@ fn proc_cell_text(p: &Proc, col: Col, has_gpu: bool) -> String {
                 String::new()
             }
         }
+        Col::GpuOn(i) => split_usage(&p.gpu_split, p.gpu_mask, i)
+            .map(fmt_pct)
+            .unwrap_or_default(),
         Col::GpuMem => {
             if has_gpu || p.gpu_mem > 0 {
                 fmt_mem(p.gpu_mem)
@@ -394,6 +475,8 @@ fn proc_cell_text(p: &Proc, col: Col, has_gpu: bool) -> String {
                 String::new()
             }
         }
+        Col::GpuMemOn(i) => split_mem_text(&p.gpu_mem_split, i),
+        Col::GpuDevice => p.gpu_device.to_string(),
         Col::Threads => p.threads.to_string(),
         Col::Handles => p.handles.to_string(),
         Col::User => p.user.to_string(),
@@ -410,7 +493,7 @@ fn format_row_details(columns: &[Col], mut cell: impl FnMut(Col) -> String) -> S
             if val.is_empty() {
                 None
             } else {
-                Some(format!("{}: {}", tr(col.label()), val))
+                Some(format!("{}: {}", col.title(), val))
             }
         })
         .collect::<Vec<_>>()
@@ -459,8 +542,7 @@ impl State {
         }
         if visible {
             self.columns.push(col);
-            self.columns
-                .sort_by_key(|c| Col::ALL.iter().position(|x| x == c));
+            self.columns.sort_by_key(|c| c.order());
         } else {
             self.columns.retain(|c| *c != col);
             if self.sort.0 == col {
@@ -566,7 +648,11 @@ impl State {
                     disk: 0.0,
                     net: None,
                     gpu: 0.0,
+                    gpu_split: Vec::new(),
                     gpu_mem: 0,
+                    gpu_mem_split: Vec::new(),
+                    gpu_mask: 0,
+                    gpu_device: String::new(),
                     threads: 0,
                     handles: 0,
                     pid: None,
@@ -588,7 +674,20 @@ impl State {
                 g.net = Some(g.net.unwrap_or(0.0) + n);
             }
             g.gpu = g.gpu.max(p.gpu);
+            if g.gpu_split.len() < p.gpu_split.len() {
+                g.gpu_split.resize(p.gpu_split.len(), 0.0);
+            }
+            for (max, usage) in g.gpu_split.iter_mut().zip(&p.gpu_split) {
+                *max = max.max(*usage);
+            }
             g.gpu_mem = g.gpu_mem.saturating_add(p.gpu_mem);
+            if g.gpu_mem_split.len() < p.gpu_mem_split.len() {
+                g.gpu_mem_split.resize(p.gpu_mem_split.len(), 0);
+            }
+            for (sum, mem) in g.gpu_mem_split.iter_mut().zip(&p.gpu_mem_split) {
+                *sum = sum.saturating_add(*mem);
+            }
+            g.gpu_mask |= p.gpu_mask;
             g.threads = g.threads.saturating_add(p.threads as u64);
             g.handles = g.handles.saturating_add(p.handles as u64);
             if status_rank(p.status) > status_rank(g.status) {
@@ -611,6 +710,7 @@ impl State {
             } else {
                 None
             };
+            g.gpu_device = gpu_device_label(g.gpu_mask, &snap.perf.gpus);
             g.user = shared_field(&snap.procs, &g.procs, |p| &p.user);
             g.publisher = shared_field(&snap.procs, &g.procs, |p| &p.company);
             g.cmdline = shared_field(&snap.procs, &g.procs, |p| &p.cmdline);
@@ -803,7 +903,8 @@ impl State {
     fn export_csv(&mut self, env: &Env) -> String {
         self.ensure_built(env);
         let has_gpu = env.snap.perf.gpus.iter().any(|g| g.has_counters);
-        let headers: Vec<&str> = self.columns.iter().map(|c| tr(c.label())).collect();
+        let labels: Vec<Cow<str>> = self.columns.iter().map(|c| c.title()).collect();
+        let headers: Vec<&str> = labels.iter().map(|l| &**l).collect();
         let mut out_rows: Vec<Vec<String>> = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
             match row {
@@ -887,21 +988,22 @@ impl State {
                 env.settings.save();
             }
             ui.separator();
+            let gpu_count = env.snap.perf.gpus.len();
             ui.menu_button(tr("Columns"), |ui| {
                 let mut changed = false;
                 for c in Col::DEFAULT {
                     let mut on = self.columns.contains(&c);
                     if ui
-                        .add_enabled(c != Col::Name, egui::Checkbox::new(&mut on, tr(c.label())))
+                        .add_enabled(c != Col::Name, egui::Checkbox::new(&mut on, &*c.title()))
                         .changed()
                     {
                         changed |= self.set_column_visible(c, on);
                     }
                 }
                 ui.separator();
-                for c in Col::OPTIONAL {
+                for c in Col::optional(gpu_count) {
                     let mut on = self.columns.contains(&c);
-                    if ui.checkbox(&mut on, tr(c.label())).changed() {
+                    if ui.checkbox(&mut on, &*c.title()).changed() {
                         changed |= self.set_column_visible(c, on);
                     }
                 }
@@ -1015,8 +1117,8 @@ impl State {
         let has_disk_perf = perf.disks.iter().any(|d| d.has_perf);
         let has_gpu = perf.gpus.iter().any(|g| g.has_counters);
 
+        let gpu_count = perf.gpus.len();
         let columns = self.columns.clone();
-        let mask = col_mask(&columns);
         let hidden_count = self.hidden_count;
         let saved_context_col = self.context_col;
         let sort = self.sort;
@@ -1051,7 +1153,7 @@ impl State {
             rect_hovered = ui.rect_contains_pointer(body_rect);
 
             let mut table = TableBuilder::new(ui)
-                .id_salt(("processes", mask))
+                .id_salt(("processes", &columns))
                 .striped(false)
                 .resizable(true)
                 .sense(Sense::click())
@@ -1082,12 +1184,18 @@ impl State {
                                 } else {
                                     "\u{2013}".to_string()
                                 }),
+                                Col::GpuOn(i) => {
+                                    Some(match perf.gpus.iter().find(|g| g.index == i as u32) {
+                                        Some(g) if g.has_counters => format!("{:.0}%", g.usage),
+                                        _ => "\u{2013}".to_string(),
+                                    })
+                                }
                                 _ => None,
                             };
                             let mut resp = header_cell_resp(
                                 ui,
                                 &pal,
-                                tr(col.label()),
+                                &col.title(),
                                 top.as_deref(),
                                 col.right_align(),
                                 sorted(col),
@@ -1111,7 +1219,7 @@ impl State {
                                     ui.close();
                                 }
                                 ui.separator();
-                                let hide_label = trf("Hide \"{0}\"", &[&tr(col.label())]);
+                                let hide_label = trf("Hide \"{0}\"", &[&col.title()]);
                                 if ui
                                     .add_enabled(col != Col::Name, egui::Button::new(hide_label))
                                     .clicked()
@@ -1125,7 +1233,7 @@ impl State {
                                     if ui
                                         .add_enabled(
                                             c != Col::Name,
-                                            egui::Checkbox::new(&mut on, tr(c.label())),
+                                            egui::Checkbox::new(&mut on, &*c.title()),
                                         )
                                         .changed()
                                     {
@@ -1133,9 +1241,9 @@ impl State {
                                     }
                                 }
                                 ui.separator();
-                                for c in Col::OPTIONAL {
+                                for c in Col::optional(gpu_count) {
                                     let mut on = columns.contains(&c);
-                                    if ui.checkbox(&mut on, tr(c.label())).changed() {
+                                    if ui.checkbox(&mut on, &*c.title()).changed() {
                                         header_action = Some(HeaderAction::Toggle(c));
                                     }
                                 }
@@ -1254,10 +1362,29 @@ impl State {
                                                     );
                                                 }
                                             }
+                                            Col::GpuOn(i) => {
+                                                if let Some(usage) = split_usage(&g.gpu_split, g.gpu_mask, i) {
+                                                    heat_cell(
+                                                        ui,
+                                                        &fmt_pct(usage),
+                                                        usage / 40.0,
+                                                        Resource::Gpu,
+                                                        &pal,
+                                                    );
+                                                }
+                                            }
                                             Col::GpuMem => {
                                                 if has_gpu || g.gpu_mem > 0 {
                                                     right_text(ui, &fmt_mem(g.gpu_mem), pal.text);
                                                 }
+                                            }
+                                            Col::GpuMemOn(i) => right_text(
+                                                ui,
+                                                &split_mem_text(&g.gpu_mem_split, i),
+                                                pal.text,
+                                            ),
+                                            Col::GpuDevice => {
+                                                cell_text(ui, &g.gpu_device, pal.text)
                                             }
                                             Col::Threads => {
                                                 right_text(ui, &g.threads.to_string(), pal.text)
@@ -1426,10 +1553,29 @@ impl State {
                                                     );
                                                 }
                                             }
+                                            Col::GpuOn(i) => {
+                                                if let Some(usage) = split_usage(&p.gpu_split, p.gpu_mask, i) {
+                                                    heat_cell(
+                                                        ui,
+                                                        &fmt_pct(usage),
+                                                        usage / 40.0,
+                                                        Resource::Gpu,
+                                                        &pal,
+                                                    );
+                                                }
+                                            }
                                             Col::GpuMem => {
                                                 if has_gpu || p.gpu_mem > 0 {
                                                     right_text(ui, &fmt_mem(p.gpu_mem), pal.text);
                                                 }
+                                            }
+                                            Col::GpuMemOn(i) => right_text(
+                                                ui,
+                                                &split_mem_text(&p.gpu_mem_split, i),
+                                                pal.text,
+                                            ),
+                                            Col::GpuDevice => {
+                                                cell_text(ui, &p.gpu_device, pal.text)
                                             }
                                             Col::Threads => {
                                                 right_text(ui, &p.threads.to_string(), pal.text)
@@ -1787,7 +1933,7 @@ fn proc_menu_body(
         if let Some((col, text)) = &copy.clicked
             && !text.is_empty()
         {
-            let label = trf("Copy \"{0}\"", &[&tr(col.label())]);
+            let label = trf("Copy \"{0}\"", &[&col.title()]);
             if ui.button(label).clicked() {
                 actions.push(Action::Copy(text.clone()));
                 ui.close();
@@ -2001,6 +2147,41 @@ mod tests {
     }
 
     #[test]
+    fn usage_and_memory_columns_per_gpu() {
+        assert_eq!(Col::optional(1), Col::OPTIONAL);
+        let offered = Col::optional(6);
+        assert_eq!(offered.len(), Col::OPTIONAL.len() + 12);
+        for i in 0..6 {
+            assert!(offered.contains(&Col::GpuOn(i)));
+            assert!(offered.contains(&Col::GpuMemOn(i)));
+        }
+
+        // Saved choices come back, in table order.
+        let saved = [
+            "gpu_device",
+            "gpu_mem_5",
+            "gpu_mem_0",
+            "gpu_1",
+            "gpu_mem",
+            "gpu_mem_x",
+        ];
+        assert_eq!(
+            resolve_columns(&saved.map(String::from)),
+            [
+                Col::Name,
+                Col::GpuOn(1),
+                Col::GpuMem,
+                Col::GpuMemOn(0),
+                Col::GpuMemOn(5),
+                Col::GpuDevice
+            ]
+        );
+        for c in Col::ALL {
+            assert_eq!(Col::from_id(&c.id()), Some(c));
+        }
+    }
+
+    #[test]
     fn columns_persistence_name_lock_and_sort_fallback() {
         let default_state = State::new(&[]);
         assert_eq!(default_state.columns, Col::DEFAULT);
@@ -2011,7 +2192,6 @@ mod tests {
 
         let mut custom = State::new(&["command_line".into(), "pid".into(), "pid".into()]);
         assert_eq!(custom.columns, vec![Col::Name, Col::Pid, Col::CommandLine]);
-        assert_ne!(col_mask(&custom.columns), col_mask(&Col::DEFAULT));
 
         // Col::Name cannot be hidden and remains locked at index 0.
         assert!(!custom.set_column_visible(Col::Name, false));
@@ -2261,6 +2441,9 @@ mod tests {
         c1.threads = 10;
         c1.handles = 200;
         c1.gpu_mem = 64 * 1024 * 1024;
+        c1.gpu_mask = 0b01;
+        c1.gpu_split = vec![5.0, 0.0];
+        c1.gpu_mem_split = vec![c1.gpu_mem, 0];
 
         let mut c2 = make_proc(102, "browser.exe");
         c2.kind = ProcKind::App;
@@ -2272,6 +2455,9 @@ mod tests {
         c2.threads = 6;
         c2.handles = 150;
         c2.gpu_mem = 32 * 1024 * 1024;
+        c2.gpu_mask = 0b10;
+        c2.gpu_split = vec![3.0, 40.0];
+        c2.gpu_mem_split = vec![0, c2.gpu_mem];
 
         let snap = Snapshot {
             seq: 1,
@@ -2288,6 +2474,9 @@ mod tests {
         assert_eq!(g.threads, 16);
         assert_eq!(g.handles, 350);
         assert_eq!(g.gpu_mem, 96 * 1024 * 1024);
+        assert_eq!(g.gpu_mask, 0b11);
+        assert_eq!(g.gpu_split, [5.0, 40.0]);
+        assert_eq!(g.gpu_mem_split, [64 * 1024 * 1024, 32 * 1024 * 1024]);
         assert_eq!(g.user, "alice");
         assert_eq!(g.publisher, "Acme Corp");
         assert_eq!(g.cmdline, "");

@@ -153,8 +153,7 @@ impl CpuSampler {
             if sum_total > 0 {
                 nt_usage =
                     (100.0 * (1.0 - sum_idle as f64 / sum_total as f64)).clamp(0.0, 100.0) as f32;
-                nt_kernel =
-                    (100.0 * sum_kernel as f64 / sum_total as f64).clamp(0.0, 100.0) as f32;
+                nt_kernel = (100.0 * sum_kernel as f64 / sum_total as f64).clamp(0.0, 100.0) as f32;
                 self.info.usage = nt_usage;
                 self.info.kernel = nt_kernel;
             }

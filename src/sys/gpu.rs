@@ -3,7 +3,7 @@
 use super::pdh;
 use super::reg::Key;
 use super::util::from_wide_buf;
-use crate::model::{GpuEngine, GpuInfo, push_hist};
+use crate::model::{GpuEngine, GpuInfo, gpu_device_label, push_hist};
 use std::collections::HashMap;
 use std::sync::Arc;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
@@ -16,9 +16,21 @@ const DISPLAY_CLASS: &str =
 #[derive(Clone, Default)]
 pub struct ProcGpu {
     pub usage: f32,
+    /// `usage` per adapter index.
+    pub usage_split: Vec<f32>,
     pub engine: Arc<str>,
     pub dedicated: u64,
+    /// `dedicated` per adapter index.
+    pub dedicated_split: Vec<u64>,
+    /// Adapters in use, one bit per adapter index.
+    pub mask: u32,
+    pub device: Arc<str>,
 }
+
+/// Merely opening an adapter (to list the GPUs, say) leaves an entry with next to no memory;
+/// a process counts as running on a GPU from this much memory, or from visible activity.
+const MIN_GPU_MEMORY: f64 = 1024.0 * 1024.0;
+const MIN_GPU_USAGE: f64 = 0.05;
 
 struct Adapter {
     luid: (u32, u32), // (high, low)
@@ -31,6 +43,7 @@ pub struct GpuSampler {
     query: Option<pdh::Query>,
     engine_util: Option<pdh::Counter>,
     proc_dedicated: Option<pdh::Counter>,
+    proc_shared: Option<pdh::Counter>,
     adapter_dedicated: Option<pdh::Counter>,
     adapter_shared: Option<pdh::Counter>,
 }
@@ -109,6 +122,7 @@ impl GpuSampler {
         let add = |path: &str| query.as_ref().and_then(|q| q.add(path));
         let engine_util = add("\\GPU Engine(*)\\Utilization Percentage");
         let proc_dedicated = add("\\GPU Process Memory(*)\\Dedicated Usage");
+        let proc_shared = add("\\GPU Process Memory(*)\\Shared Usage");
         let adapter_dedicated = add("\\GPU Adapter Memory(*)\\Dedicated Usage");
         let adapter_shared = add("\\GPU Adapter Memory(*)\\Shared Usage");
         if let Some(q) = &query {
@@ -119,6 +133,7 @@ impl GpuSampler {
             query,
             engine_util,
             proc_dedicated,
+            proc_shared,
             adapter_dedicated,
             adapter_shared,
         }
@@ -131,6 +146,8 @@ impl GpuSampler {
         // (luid, engine index) -> (type, summed utilisation)
         let mut engines: HashMap<((u32, u32), u32), (String, f64)> = HashMap::new();
         let mut have_util = false;
+        // (pid, adapter index) -> dedicated + shared bytes
+        let mut proc_mem: HashMap<(u32, usize), f64> = HashMap::new();
         if collected {
             if let Some(c) = &self.engine_util {
                 let values = c.array();
@@ -149,13 +166,18 @@ impl GpuSampler {
                         && value > 0.0
                     {
                         let p = procs.entry(pid).or_default();
+                        let adapter = self.adapter_index(Some(luid));
+                        if let Some(idx) = adapter {
+                            p.usage_split.resize(self.adapters.len(), 0.0);
+                            let usage = &mut p.usage_split[idx];
+                            *usage = usage.max((value as f32).min(100.0));
+                            if value >= MIN_GPU_USAGE {
+                                p.mask |= 1 << idx;
+                            }
+                        }
                         if value as f32 > p.usage {
                             p.usage = (value as f32).min(100.0);
-                            let idx = self
-                                .adapters
-                                .iter()
-                                .position(|a| a.luid == luid)
-                                .unwrap_or(0);
+                            let idx = adapter.unwrap_or(0);
                             p.engine = Arc::from(format!("GPU {idx} - {ty}").as_str());
                         }
                     }
@@ -163,9 +185,30 @@ impl GpuSampler {
             }
             if let Some(c) = &self.proc_dedicated {
                 for (name, value) in c.array() {
-                    if let Some(pid) = parse_instance(&name).pid {
-                        procs.entry(pid).or_default().dedicated += value.max(0.0) as u64;
+                    let inst = parse_instance(&name);
+                    if let Some(pid) = inst.pid {
+                        let p = procs.entry(pid).or_default();
+                        p.dedicated += value.max(0.0) as u64;
+                        if let Some(idx) = self.adapter_index(inst.luid) {
+                            p.dedicated_split.resize(self.adapters.len(), 0);
+                            p.dedicated_split[idx] += value.max(0.0) as u64;
+                            *proc_mem.entry((pid, idx)).or_default() += value.max(0.0);
+                        }
                     }
+                }
+            }
+            // Integrated GPUs may keep everything in shared memory.
+            if let Some(c) = &self.proc_shared {
+                for (name, value) in c.array() {
+                    let inst = parse_instance(&name);
+                    if let (Some(pid), Some(idx)) = (inst.pid, self.adapter_index(inst.luid)) {
+                        *proc_mem.entry((pid, idx)).or_default() += value.max(0.0);
+                    }
+                }
+            }
+            for ((pid, idx), bytes) in proc_mem {
+                if bytes >= MIN_GPU_MEMORY {
+                    procs.entry(pid).or_default().mask |= 1 << idx;
                 }
             }
         }
@@ -238,10 +281,20 @@ impl GpuSampler {
             push_hist(&mut a.info.hist_shared, s);
         }
 
-        (
-            self.adapters.iter().map(|a| a.info.clone()).collect(),
-            procs,
-        )
+        let gpus: Vec<GpuInfo> = self.adapters.iter().map(|a| a.info.clone()).collect();
+        // Few distinct combinations exist, so processes share the text.
+        let mut labels: HashMap<u32, Arc<str>> = HashMap::new();
+        for p in procs.values_mut() {
+            p.device = labels
+                .entry(p.mask)
+                .or_insert_with(|| Arc::from(gpu_device_label(p.mask, &gpus)))
+                .clone();
+        }
+        (gpus, procs)
+    }
+
+    fn adapter_index(&self, luid: Option<(u32, u32)>) -> Option<usize> {
+        self.adapters.iter().position(|a| Some(a.luid) == luid)
     }
 }
 
@@ -320,8 +373,26 @@ mod tests {
         assert_eq!(i.luid, Some((0, 0xD3F5)));
         assert_eq!(i.engine, Some(3));
         assert_eq!(i.engine_type, "VideoDecode");
+        let p = parse_instance("pid_1234_luid_0x00000000_0x0000D3F5_phys_0");
+        assert_eq!((p.pid, p.luid), (Some(1234), Some((0, 0xD3F5))));
         let m = parse_instance("luid_0x00000000_0x0000D3F5_phys_0");
         assert_eq!(m.pid, None);
         assert_eq!(m.luid, Some((0, 0xD3F5)));
+    }
+
+    #[test]
+    fn labels_the_adapters_in_use() {
+        let gpus: Vec<GpuInfo> = ["iGPU", "dGPU"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| GpuInfo {
+                index: i as u32,
+                name: name.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(gpu_device_label(0, &gpus), "");
+        assert_eq!(gpu_device_label(0b10, &gpus), "GPU 1 - dGPU");
+        assert_eq!(gpu_device_label(0b11, &gpus), "GPU 0 + GPU 1");
     }
 }

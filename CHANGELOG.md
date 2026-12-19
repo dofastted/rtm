@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Added
+- **GPU device** column on the **Processes** and **Details** pages, showing which GPU each process is running on (right-click a column header to switch it on).
+- **GPU 0**, **GPU 1**, … and **GPU 0 memory**, **GPU 1 memory**, … columns on the **Processes** page, splitting GPU usage and memory by GPU on PCs with several.
+
 ## 0.7.1
 
 Fixed

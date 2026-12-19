@@ -101,7 +101,7 @@ window, right-click for the menu.
 | App history | CPU time, network and disk use per app, recorded while the program runs. |
 | Startup apps | Run keys and Startup folders; enable / disable (the same switch Windows uses); last BIOS time. |
 | Users | Sessions and their processes; disconnect, sign off, send a message. |
-| Details | One row per process, 27 selectable columns; end task or process tree, priority, affinity, suspend / resume, memory dump, go to services, copy. |
+| Details | One row per process, 28 selectable columns; end task or process tree, priority, affinity, suspend / resume, memory dump, go to services, copy. |
 | Services | Start, stop, restart; open the Services console; go to the hosting process. |
 
 Plus: Run new task (optionally as administrator), filter box, update speed, light / dark theme,
